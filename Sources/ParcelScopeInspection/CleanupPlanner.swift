@@ -4,12 +4,17 @@ import Foundation
 public enum CleanupPlanner {
     /// Sorts paths so that children (leaf nodes) always come before their parent directories.
     public static func sortLeafFirst(_ paths: [String]) -> [String] {
+        leafFirstHierarchy(paths).orderedPaths
+    }
+
+    private static func leafFirstHierarchy(_ paths: [String]) -> (orderedPaths: [String], directories: Set<String>) {
         let uniquePaths = Set(paths)
         var childrenByParent: [String: [String]] = [:]
         var roots: [String] = []
+        var nearestByParent: [String: String?] = [:]
 
         for path in uniquePaths {
-            if let parent = nearestAncestor(of: path, in: uniquePaths) {
+            if let parent = nearestAncestor(of: path, in: uniquePaths, cache: &nearestByParent) {
                 childrenByParent[parent, default: []].append(path)
             } else {
                 roots.append(path)
@@ -21,23 +26,21 @@ public enum CleanupPlanner {
         }
 
         var sorted: [String] = []
+        sorted.reserveCapacity(uniquePaths.count)
         for root in roots.sorted(by: pathSort) {
             appendPostOrder(path: root, childrenByParent: childrenByParent, sorted: &sorted)
         }
-        return sorted
+        // Every listed ancestor of a descendant has at least one edge in this hierarchy.
+        return (sorted, Set(childrenByParent.keys))
     }
 
     /// Applies conservative path policy; this is not a runtime SIP/SSV entitlement check.
     public static func isProtected(path: String, volume: String = "/") -> Bool {
-        guard CleanupPathSafety.isValid(path: path, volume: volume) else { return true }
-        let normalizedPath = pathRelativeToVolume(path, volume: volume)
-
-        if normalizedPath == "/usr/local" || normalizedPath.hasPrefix("/usr/local/") {
-            return false
+        guard let relativePath = CleanupPathSafety.removablePathRelativeToVolume(path: path, volume: volume) else {
+            return true
         }
-
         return protectedPrefixes.contains { prefix in
-            normalizedPath == prefix || normalizedPath.hasPrefix(prefix + "/")
+            relativePath == prefix.path || relativePath.hasPrefix(prefix.directoryPrefix)
         }
     }
 
@@ -48,9 +51,7 @@ public enum CleanupPlanner {
         volume: String,
         installLocation: String = "/"
     ) -> CleanupPlan {
-        let relativePaths = files.map(\.relativePath)
-        let sortedPaths = sortLeafFirst(relativePaths)
-        let directoryPaths = findDirectoryPaths(in: Set(relativePaths))
+        let (sortedPaths, directoryPaths) = leafFirstHierarchy(files.map(\.relativePath))
 
         let actions = sortedPaths.map { relativePath in
             let absolutePath = makeAbsolutePath(
@@ -80,7 +81,7 @@ public enum CleanupPlanner {
         "/bin",
         "/sbin",
         "/var/db/receipts"
-    ]
+    ].map { (path: $0, directoryPrefix: $0 + "/") }
 
     private static func appendPostOrder(
         path: String,
@@ -93,15 +94,21 @@ public enum CleanupPlanner {
         sorted.append(path)
     }
 
-    private static func nearestAncestor(of path: String, in paths: Set<String>) -> String? {
-        var candidate = parentPath(of: path)
-        while let current = candidate {
-            if paths.contains(current) {
-                return current
-            }
+    private static func nearestAncestor(
+        of path: String,
+        in paths: Set<String>,
+        cache: inout [String: String?]
+    ) -> String? {
+        guard let parent = parentPath(of: path) else { return nil }
+        if let cached = cache[parent] { return cached }
+
+        var candidate: String? = parent
+        while let current = candidate, !paths.contains(current) {
             candidate = parentPath(of: current)
         }
-        return nil
+        // Retain misses, since siblings often have the same unlisted parent.
+        cache.updateValue(candidate, forKey: parent)
+        return candidate
     }
 
     private static func parentPath(of path: String) -> String? {
@@ -119,46 +126,15 @@ public enum CleanupPlanner {
         lhs < rhs
     }
 
-    private static func findDirectoryPaths(in paths: Set<String>) -> Set<String> {
-        var directories: Set<String> = []
-        for path in paths {
-            var candidate = parentPath(of: path)
-            while let current = candidate {
-                if paths.contains(current) {
-                    directories.insert(current)
-                }
-                candidate = parentPath(of: current)
-            }
-        }
-        return directories
-    }
-
     public static func makeAbsolutePath(relativePath: String, volume: String, installLocation: String) -> String {
+        if volume == "/", installLocation == "/" {
+            return "/" + trimSlashes(relativePath)
+        }
         if relativePath.hasPrefix("/") {
             return join(volume, relativePath)
         }
 
         return join(volume, installLocation, relativePath)
-    }
-
-    private static func pathRelativeToVolume(_ path: String, volume: String) -> String {
-        let normalizedPath = normalizeAbsolutePath(path)
-        let normalizedVolume = normalizeVolume(volume)
-
-        guard normalizedVolume != "/" else {
-            return normalizedPath
-        }
-
-        if normalizedPath == normalizedVolume {
-            return "/"
-        }
-
-        let prefix = normalizedVolume + "/"
-        if normalizedPath.hasPrefix(prefix) {
-            return "/" + normalizedPath.dropFirst(prefix.count)
-        }
-
-        return normalizedPath
     }
 
     private static func join(_ components: String...) -> String {
@@ -170,20 +146,11 @@ public enum CleanupPlanner {
         return joined.isEmpty ? "/" : joined
     }
 
-    private static func normalizeAbsolutePath(_ path: String) -> String {
-        "/" + trimSlashes(path)
-    }
-
     private static func trimSlashes(_ path: String) -> Substring {
         var value = path[...]
         while value.first == "/" { value.removeFirst() }
         while value.last == "/" { value.removeLast() }
         return value
-    }
-
-    private static func normalizeVolume(_ volume: String) -> String {
-        let normalized = normalizeAbsolutePath(volume)
-        return normalized == "/" ? "/" : normalized
     }
 }
 
@@ -195,12 +162,17 @@ public enum CleanupPathSafety {
             && !components.contains(".") && !components.contains("..")
     }
 
+    private static let excludedRoots: Set<String> = [
+        "", "/", "/usr", "/usr/local", "/Library", "/Applications", "/Users", "/private", "/var", "/Volumes"
+    ]
+
     private static func relativePathIfLexical(path: String, volume: String) -> String? {
-        guard path.hasPrefix("/"), isValidVolume(volume), !path.utf8.contains(0) else { return nil }
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
         let components = path.split(separator: "/")
         guard !components.contains(".."), !components.contains(".") else { return nil }
         let normalized = "/" + components.joined(separator: "/")
         if volume == "/" { return normalized }
+        guard isValidVolume(volume) else { return nil }
         let root = "/" + volume.split(separator: "/").joined(separator: "/")
         guard normalized == root || normalized.hasPrefix(root + "/") else { return nil }
         return String(normalized.dropFirst(root.count))
@@ -211,10 +183,14 @@ public enum CleanupPathSafety {
     }
 
     public static func isValid(path: String, volume: String) -> Bool {
-        guard let relative = relativePathIfLexical(path: path, volume: volume) else { return false }
-        return !["", "/", "/usr", "/usr/local", "/Library", "/Applications", "/Users", "/private", "/var", "/Volumes"].contains(relative)
+        removablePathRelativeToVolume(path: path, volume: volume) != nil
     }
 
+    static func removablePathRelativeToVolume(path: String, volume: String) -> String? {
+        guard let relative = relativePathIfLexical(path: path, volume: volume),
+              !excludedRoots.contains(relative) else { return nil }
+        return relative
+    }
 }
 
 public enum ShellLiteral {
